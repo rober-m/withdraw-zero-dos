@@ -1,0 +1,13 @@
+# Downloaded cardano-node release binaries (~1.2G; fetch with devnet/fetch-node.sh)
+.bin/
+
+# Generated devnet: keys, genesis, chain db, sockets, logs (create with devnet/start.sh)
+devnet/env/
+devnet/*.log
+
+# Derived tx artifacts from the scenario scripts
+scenarios/work/
+
+# Aiken build output
+protocol/build/
+protocol/artifacts/
