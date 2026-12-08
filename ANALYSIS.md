@@ -45,86 +45,78 @@ while the matching rule stays **strict**.
    withdrawal must equal the balance. It was built to withdraw **0**; balance is
    now **1**; the ledger rejects it (`WithdrawalAmountsInexactInLegacyMode`).
 
-This reproduces on the devnet in `scenarios/02_dos_direct_deposit.sh`.
+This reproduces on the devnet in `scenarios/02_dos_direct_deposit.sh`. The
+failure is **phase-1** (ledger): the tx is invalid and never included, so the
+victim pays no fee and loses no collateral. The damage is to **liveness**.
 
-### Severity depends on one implementation detail
+## 3. Is the DoS "always possible"?
 
-The ledger failure here is a **phase-1** (ledger) failure: the transaction is
-**invalid and never included**, so the victim pays **no fee and loses no
-collateral**. The damage is therefore to **liveness/availability**, not funds —
-*provided the funds are still recoverable*. Whether they are depends on the
-on-chain spend check:
+The question reduces to **what amount the off-chain builder withdraws** — there
+is nothing to fix on-chain (a presence-only spend check, the normal form,
+already accepts any amount). Three cases:
 
-- **Amount-agnostic spend check (presence only — the common and recommended
-  form, and what `vault.ak` does):** the validator accepts a withdrawal of *any*
-  amount. The victim can recover by withdrawing the **actual current balance**
-  instead of 0 (shown in `03_recover_and_regrief.sh`). Outcome: **recoverable;
-  degraded availability + a front-run race** (section 4).
+### (a) Naive builder — withdraws a fixed `0` → YES: deterministic & permanent
 
-- **Amount-constrained spend check (validator hard-requires the withdrawal
-  amount to be `0`):** recovery by draining is impossible, because draining
-  needs amount = balance ≠ 0, which the validator forbids. Outcome: **permanent
-  freeze** until the balance is somehow returned to 0 — which an outsider can
-  prevent indefinitely. **This is the dangerous case.** Any "defensive"
-  `amount == 0` check turns a liveness nuisance into a fund-freeze.
+The attacker keeps the balance `> 0` continuously (one dust deposit per block,
+trivially cheap). `0 == balance` is then never satisfiable, so **every unlock
+fails, forever, no recovery.** This is the case that matters, because **every
+withdraw-0 contract in existence was written to withdraw `0`** — so every one of
+them is broken-by-default the instant the fork activates, until its *off-chain*
+builders are changed. No contract redeploy is even involved; the brick is purely
+a property of the transaction the protocol emits.
 
-## 3. Who is actually in danger (scoping)
+### (b) Balance-adaptive builder — withdraws the live balance → NO: a griefing race
 
-**Not** "all Plutus V3 scripts." The conjunction required is narrow:
+The victim can always drain the *actual* balance (shown in
+`03_recover_and_regrief.sh` (a)), so **funds are never frozen**. But in legacy
+mode the withdrawal amount is a fixed field that must equal the balance *at
+application time*, and the balance is third-party-mutable — so **there is no
+transaction the victim can build that is guaranteed to succeed**: any
+`W = observed balance` is invalidated by a deposit that lands first
+(`03_...(c)`). The attacker can deny *any given attempt* but not *all* attempts
+— Cardano has no deterministic fee-priority front-running, and each deposit
+costs a real fee, so the victim retries against the fresh balance and eventually
+lands. Net: **unpredictable latency / forced retries, not a lock.** For a batcher
+or anything needing reliable inclusion, that degraded liveness is still a real
+availability attack; for a low-frequency vault it is a nuisance.
 
-- Uses the **withdraw-0 / forwarding pattern** with a **≤ V3** stake-withdrawal
-  script as the once-per-tx anchor; **and**
-- The spending transaction fixes the withdrawal to **0** (off-chain), rather
-  than to the live balance.
+### (c) Pure Plutus V4 (normal mode) → NO: immune
 
-Then:
+The fork also unlocks the escape. Normal mode checks `W <= balance`, so
+`withdraw 0` is valid at *any* balance (`0 <= balance`). Deposit all you want; it
+stays valid. **A single ≤V3 script anywhere in the tx re-arms legacy mode**, so
+immunity is all-or-nothing on V4.
 
-| Spend check constrains amount to 0? | Result |
+### Summary
+
+| Unlock path | Attacker outcome |
 |---|---|
-| No (presence only) | Recoverable; availability DoS + front-run race |
-| Yes (`amount == 0`) | **Permanent freeze** (funds locked) |
+| ≤V3, withdraws fixed `0` (**all deployed withdraw-0 today**) | **Permanent, deterministic DoS** |
+| ≤V3, withdraws live balance | Persistent griefing race (recoverable) |
+| Pure V4 (normal mode), or non-withdrawal anchor | Immune |
 
-**Not affected:** ordinary staking/withdrawal scripts that already withdraw the
-real balance; protocols whose once-per-tx anchor is a **mint** or a
-**protocol-owned input** rather than a withdrawal; and pure-**V4** transactions
-(normal mode, `0 <= balance`). A single V3 script in the tx re-arms legacy mode,
-so "mostly V4 but one V3 helper" is still exposed.
-
-You **cannot** prevent the deposits: the reward address is public (it is the
-script hash) and the ledger accepts deposits from anyone. Mitigation must remove
-the *dependence* on the balance, not try to block deposits.
-
-## 4. Residual risk even with an amount-agnostic check
-
-With a presence-only spend check you can always withdraw the live balance, but:
-
-- The balance is third-party-mutable, so a deposit that lands **between the
-  victim building the tx and it being applied** invalidates that specific tx
-  (`03_recover_and_regrief.sh` part (c)). The victim just resubmits.
-- Cardano has **no deterministic fee-based front-running** (no priority gas
-  auction), and each deposit costs the attacker a real fee, so this is a weak,
-  costly, *probabilistic* grief — occasional resubmits, not a freeze. High-
-  throughput protocols barely notice; low-frequency high-value vaults are
-  annoyed, not bricked.
+So, scoped to **Plutus V3**: the fork turns the "balance is 0" invariant — which
+*every* withdraw-0 implementation assumes — into something any outsider can
+cheaply and permanently falsify. In the only form that is actually deployed
+(builders that emit `withdraw 0`), the DoS is **always possible and permanent**.
+It stops being so only by leaving the fixed-0 assumption (case b, a race) or
+leaving legacy mode entirely (case c, immune). You **cannot** prevent the
+deposits themselves — the reward address is the public script hash — so every
+fix below removes the *dependence* on the balance rather than blocking deposits.
 
 ## 5. Mitigations (ranked)
 
 ### M1 — Withdraw the *actual* balance, never a hard-coded 0  ·  off-chain, no redeploy
-If the spend validator only checks **presence** of the withdrawal (it should),
-the transaction builder can withdraw `balance` instead of `0`. Validator passes;
-exact-drain satisfied. **Verified**: `03_recover_and_regrief.sh` (a) unlocks
+Since the spend check is presence-only, the transaction builder can withdraw the
+live `balance` instead of `0`. Validator passes; exact-drain satisfied. This is
+the *minimum* change that stops the **permanent** DoS (case a) — it downgrades it
+to the **race** (case b). **Verified**: `03_recover_and_regrief.sh` (a) unlocks
 with amount = live balance. Make it routine — always sweep the balance to the
-protocol treasury/fee — so deposits become harmless donations.
-*Limitation:* the front-run race in §4 (retry on the rare collision). No
-contract change needed.
+protocol treasury/fee — so deposits become harmless donations. *Limitation:* the
+front-run race remains (retry on collision); no contract change needed, but every
+off-chain builder/indexer/wallet path that emits the unlock must be updated.
 
-### M2 — Never constrain the withdrawal amount on-chain  ·  contract review / redeploy
-Audit the spend validator: it must check only that the withdrawal **credential**
-is present, never that the **amount** equals 0. Removing an `amount == 0` check
-is what separates "annoying" (M1 applies) from "funds frozen." This is the
-single most important code-level check for existing V3 protocols.
-
-### M3 — Replace the withdraw-0 anchor with a Dijkstra **guard script (CIP-112)**  ·  redesign
+### M2 — Replace the withdraw-0 anchor with a Dijkstra **guard script (CIP-112)**  ·  redesign
 Dijkstra ships guard scripts (`GuardingPurpose` / `RequireGuard`, tx-body
 `guards` / `requiredTopLevelGuards`): a script that runs **once per transaction**
 without spending or minting — purpose-built for the "run shared logic once" need
@@ -133,20 +125,21 @@ no balance to perturb and no exact-drain rule. This is the intended, structural
 fix. *Cost:* new script type + off-chain plumbing; the spend validators forward
 to a required guard instead of a withdrawal.
 
-### M4 — Move the unlock to pure **Plutus V4** (normal mode)  ·  recompile, post-Dijkstra
+### M3 — Move the unlock to pure **Plutus V4** (normal mode)  ·  recompile, post-Dijkstra
 If **every** script in the unlock tx is ≥ V4, the tx is in normal mode where
-`0 <= balance` holds, so withdraw-0 is valid at any balance. **Code-verified**
-via the `RelLTEQ` path; not runtime-tested here (V4 currently has the same
-primitives as V3, so recompilation is the main work). *Sharp edge:* one V3
-script anywhere in the tx re-arms legacy mode — all-or-nothing.
+`0 <= balance` holds, so withdraw-0 is valid at any balance — fully immune (case
+c). **Code-verified** via the `RelLTEQ` path; not runtime-tested here (V4
+currently has the same primitives as V3, so recompilation is the main work).
+*Sharp edge:* one V3 script anywhere in the tx re-arms legacy mode —
+all-or-nothing.
 
-### M5 — Use a mint/burn (or protocol-owned input) as the forwarding anchor  ·  redesign
+### M4 — Use a mint/burn (or protocol-owned input) as the forwarding anchor  ·  redesign
 Instead of "a withdrawal from my credential exists," require "this tx mints
 token X from the central policy" (policy runs once per tx) or "this
 protocol-owned UTxO is spent." Neither is tied to a mutable reward balance.
 Robust, but adds a token round-trip or single-UTxO contention.
 
-### M6 — (promising, **needs verification**) Put the withdraw-0 in a CIP-118 **sub-transaction**
+### M5 — (promising, **needs verification**) Put the withdraw-0 in a CIP-118 **sub-transaction**
 In the ledger, legacy-mode **sub-transaction** withdrawals are checked with
 `<= balance` (`validateWithdrawalsAgainstOriginalAccounts` → `checkLegacy` uses
 `withdrawalsThatExceedAccountBalance`), while only **top-level** withdrawals must
@@ -157,14 +150,18 @@ observe in nested-tx context — **verify on-chain before relying on it.**
 
 ## 6. Recommendation
 
-- **Immediate (any V3 withdraw-0 protocol):** apply **M2** (audit out any
-  `amount == 0` on-chain check) and **M1** (builders withdraw the live balance /
-  sweep it). Together these take the worst case from *funds frozen* to a minor,
-  self-healing availability nuisance — with no on-chain redeploy if the
-  validator was already amount-agnostic.
-- **Next design iteration:** migrate the forwarding anchor off the reward
-  account entirely — **M3 (guards)** preferred, **M5 (mint)** as a pre-guard
-  option — and compile the unlock path to **V4 (M4)** so it runs in normal mode.
+- **Immediate (every deployed V3 withdraw-0 protocol):** apply **M1** — change
+  the off-chain builders to withdraw the *live balance*, not `0`. This is what
+  turns the permanent, deterministic brick (case a) into a recoverable race
+  (case b), and needs no on-chain redeploy. It is urgent precisely because the
+  break is automatic at fork activation and affects contracts that cannot be
+  changed, only re-driven off-chain.
+- **To actually remove the attack (not just the freeze):** leave legacy mode.
+  Migrate the forwarding anchor off the reward account — **M2 (guards, CIP-112)**
+  preferred as the intended Dijkstra replacement, **M4 (mint)** as an option that
+  works today — and/or compile the unlock path to **V4 (M3)** so it runs in
+  normal mode and withdraw-0 is valid at any balance. These are immune, not just
+  recoverable.
 
 ## Verification status
 
@@ -176,8 +173,8 @@ observe in nested-tx context — **verify on-chain before relying on it.**
 | Attack freezes amount-0 unlock | `scenarios/02_dos_direct_deposit.sh` |
 | Recovery via actual-balance withdrawal (M1) | `scenarios/03_recover_and_regrief.sh` (a) |
 | Front-run race | `scenarios/03_recover_and_regrief.sh` (c) |
-| Guards (CIP-112) exist (M3) | ledger `Dijkstra/Scripts.hs`, `TxBody.hs` (code) |
-| Sub-tx partial withdrawal in legacy mode (M6) | ledger `Rules/Entities.hs` (code) — **not run** |
+| Guards (CIP-112) exist (M2) | ledger `Dijkstra/Scripts.hs`, `TxBody.hs` (code) |
+| Sub-tx partial withdrawal in legacy mode (M5) | ledger `Rules/Entities.hs` (code) — **not run** |
 
 > Based on cardano-node 11.2.1 (pre-release) and cardano-ledger `54e24ba`.
 > Names/flags may shift before the mainnet hard fork (targeted Q1 2027, pending
