@@ -1,181 +1,121 @@
-# Are Plutus V3 scripts in danger after Dijkstra? Analysis & mitigations
+# The Dijkstra direct-deposit DoS on withdraw-0 protocols
 
-## 1. What actually changed in Dijkstra
+A new denial-of-service that the **Dijkstra hard fork** enables against any
+protocol built on the **withdraw-0 trick** with a Plutus ≤ V3 script: an
+outsider can permanently brick every unlock transaction for the cost of a
+dust deposit. Reproduced end-to-end on a local Dijkstra devnet (see
+`scenarios/` and the reproduction section below).
 
-The "exact-drain" rule is **not new**. Since Shelley, a reward withdrawal has
-had to withdraw the account's *entire* balance — that is exactly why the
-withdraw-0 trick has always withdrawn **0**: it relied on the account balance
-being **0**. Protocols kept it at 0 by registering the stake credential (so the
-withdrawal is valid) but **never delegating** it (so staking rewards never
-accrue). That "balance is always 0" invariant is what made the trick safe.
+## The trick, and the invariant it silently assumed
 
-Two Dijkstra changes bear on this:
+The withdraw-0 trick makes batch spending cheap by forwarding a spending
+validator's real logic to a **withdrawal (stake) validator**, which the ledger
+runs **once per transaction** instead of once per input. Each `spend` handler
+does no policy work of its own; it only requires that the transaction carries
+a withdrawal from the script's own reward account — conventionally of **0
+lovelace**.
 
-- **New capability — consent-free direct deposits.** `transaction build
+Since Shelley, a reward withdrawal has had to drain the account's balance
+*exactly*. That is precisely why the trick withdraws **0**: it silently
+assumed the account balance is **always 0** — an invariant protocols
+maintained by registering the stake credential (so a withdrawal is valid) but
+never delegating it (so no staking rewards ever accrue). Every withdraw-0
+implementation in existence carries this assumption.
+
+## What Dijkstra changes
+
+- **Consent-free direct deposits (new).** `transaction build
   --direct-deposit STAKE+N` lets *anyone* credit lovelace to *any registered*
   reward account. The ledger only checks the account exists and the network id
   matches (`validateMissingAccountsInDirectDeposits`,
-  `validateWrongNetworkInDirectDeposit`); there is **no signature or consent**
-  from the target account. Pre-Dijkstra there was no cheap way for a third party
-  to credit someone else's reward account (rewards need the owner to delegate;
-  treasury payouts need governance; MIR was removed in Conway).
-  **This removes the "always 0" invariant the trick depended on.**
+  `validateWrongNetworkInDirectDeposit`) — no signature, no consent from the
+  target. Pre-Dijkstra there was no cheap way for a third party to credit
+  someone else's reward account (rewards require the owner to delegate;
+  treasury payouts require governance; MIR was removed in Conway). **The
+  "balance is always 0" invariant is gone.**
+- **The strict rule remains for ≤ V3.** Dijkstra relaxes withdrawals to
+  `amount <= balance` in "normal mode", but only for transactions containing
+  *no* Plutus script ≤ V3. Any ≤ V3 script anywhere in the tx puts it in
+  **legacy mode**, where the top-level withdrawal must still equal the
+  balance exactly (`WithdrawalAmountsInexactInLegacyMode`).
 
-- **Relaxation that does NOT help V3 — legacy vs normal mode.** The withdrawal
-  check now has two modes (ledger `State/Account.hs`):
-  - **normal mode:** `withdrawalAmount <= balance` (`RelLTEQ`) — partial
-    withdrawals, including 0, are allowed.
-  - **legacy mode:** `withdrawalAmount == balance` (`RelEQ`) — the old
-    exact-drain, failing with `WithdrawalAmountsInexactInLegacyMode`.
+Net effect: the balance a withdraw-0 transaction must match is now
+**attacker-mutable**, while the matching rule stays **strict**.
 
-  A transaction is in **legacy mode whenever it uses *any* Plutus ≤ V3 script**
-  (`dsattPlutusLegacyMode = not (null (filter (<= PlutusV3) languagesUsed))`).
-  So the relaxation is reserved for pure-V4 transactions; **every V3 protocol
-  stays on the strict exact-drain rule.**
+## The attack
 
-Net effect: the balance a V3 withdraw-0 tx must match is now **attacker-mutable**,
-while the matching rule stays **strict**.
+1. The protocol's stake credential is registered (required for withdraw-0).
+2. The attacker sends a single `--direct-deposit <protocol reward addr>+1`.
+   Cost: 1 lovelace plus one transaction fee (~0.17 ADA at mainnet rates). No
+   interaction with the protocol, no consent.
+3. Every unlock transaction was built to withdraw 0; the balance is now 1;
+   `0 == balance` fails, so the ledger rejects the tx
+   (`WithdrawalAmountsInexactInLegacyMode`). The attacker repeats the dust
+   deposit each block to keep every unlock failing.
 
-## 2. The attack, precisely
+The failure is **phase-1** (ledger validation at submission): the tx never
+enters a block, so the victim loses no fee and no collateral. The damage is
+pure **liveness** — every UTxO guarded by the trick is frozen.
 
-1. The protocol's stake/withdraw script is registered (required for withdraw-0).
-2. Attacker sends one `--direct-deposit <protocol reward addr>+1`. Cost: 1
-   lovelace + ~0.17 ADA fee. No interaction with the protocol, no consent.
-3. The protocol's unlock tx uses a V3 script → legacy mode → the top-level
-   withdrawal must equal the balance. It was built to withdraw **0**; balance is
-   now **1**; the ledger rejects it (`WithdrawalAmountsInexactInLegacyMode`).
+## Reproduction (re-verified 2026-12-09)
 
-This reproduces on the devnet in `scenarios/02_dos_direct_deposit.sh`. The
-failure is **phase-1** (ledger): the tx is invalid and never included, so the
-victim pays no fee and loses no collateral. The damage is to **liveness**.
+Fresh devnet — cardano-node 11.2.1 (git `90bc1cd`), Dijkstra / protocol
+version 12 from epoch 0 — Aiken vault, Plutus V3, 4 locked UTxOs, reward
+balance 0.
 
-## 3. Is the DoS "always possible"?
+- `01_happy_path.sh` — one amount-0 withdrawal authorises the batch spend of
+  all 4 UTxOs. Succeeds: with balance 0, `0 == 0` is an exact drain.
+- `02_dos_direct_deposit.sh` — the attacker (an unrelated wallet, no script
+  witness, no consent) deposits 1 lovelace. The *identical* unlock tx still
+  **builds** fine but is **rejected at submission** with
 
-The question reduces to **what amount the off-chain builder withdraws** — there
-is nothing to fix on-chain (a presence-only spend check, the normal form,
-already accepts any amount). Three cases:
+  ```
+  ShelleyTxValidationError ShelleyBasedEraDijkstra
+    ... (WithdrawalAmountsInexactInLegacyMode
+        ... (ScriptHashObj <vault script hash>)
+        ... Mismatch (RelEQ) {supplied: Coin 0, expected: Coin <live balance>})
+  ```
 
-### (a) Naive builder — withdraws a fixed `0` → YES: deterministic & permanent
+  All UTxOs remain locked.
+- `03_recover_and_regrief.sh` — (a) unlocking by withdrawing the *exact live
+  balance* works; (b) the attacker re-bricks the re-locked vault for another
+  1 lovelace; (c) a deposit that lands between the victim's build and submit
+  invalidates the pre-built tx with the same error — the front-run race.
+- `04_sustained_dos.sh` — an indefinite stream: pre-signed 1-lovelace
+  deposits submitted every 0.05 s deny even the *adaptive* victim (one that
+  re-reads the live balance and retries immediately). All 5 attempts were
+  rejected (`WithdrawalAmountsInexactInLegacyMode`), the vault stayed locked,
+  and the victim's on-chain cost was exactly 0 (phase-1 rejections never
+  enter a block); the first attempt after the stream stopped landed. The
+  mechanism is insertion-order block application (no fee priority — a
+  60k-fee deposit loses a tie to a 24k-fee unlock submitted earlier), so a
+  deposit submitted inside the victim's build window always precedes its
+  unlock on chain.
 
-The attacker keeps the balance `> 0` continuously (one dust deposit per block,
-trivially cheap). `0 == balance` is then never satisfiable, so **every unlock
-fails, forever, no recovery.** This is the case that matters, because **every
-withdraw-0 contract in existence was written to withdraw `0`** — so every one of
-them is broken-by-default the instant the fork activates, until its *off-chain*
-builders are changed. No contract redeploy is even involved; the brick is purely
-a property of the transaction the protocol emits.
+## Impact
 
-### (b) Balance-adaptive builder — withdraws the live balance → NO: a griefing race
-
-The victim can always drain the *actual* balance (shown in
-`03_recover_and_regrief.sh` (a)), so **funds are never frozen**. But in legacy
-mode the withdrawal amount is a fixed field that must equal the balance *at
-application time*, and the balance is third-party-mutable — so **there is no
-transaction the victim can build that is guaranteed to succeed**: any
-`W = observed balance` is invalidated by a deposit that lands first
-(`03_...(c)`). The attacker can deny *any given attempt* but not *all* attempts
-— Cardano has no deterministic fee-priority front-running, and each deposit
-costs a real fee, so the victim retries against the fresh balance and eventually
-lands. Net: **unpredictable latency / forced retries, not a lock.** For a batcher
-or anything needing reliable inclusion, that degraded liveness is still a real
-availability attack; for a low-frequency vault it is a nuisance.
-
-### (c) Pure Plutus V4 (normal mode) → NO: immune
-
-The fork also unlocks the escape. Normal mode checks `W <= balance`, so
-`withdraw 0` is valid at *any* balance (`0 <= balance`). Deposit all you want; it
-stays valid. **A single ≤V3 script anywhere in the tx re-arms legacy mode**, so
-immunity is all-or-nothing on V4.
-
-### Summary
-
-| Unlock path | Attacker outcome |
+| Unlock path | Outcome while under attack |
 |---|---|
-| ≤V3, withdraws fixed `0` (**all deployed withdraw-0 today**) | **Permanent, deterministic DoS** |
-| ≤V3, withdraws live balance | Persistent griefing race (recoverable) |
-| Pure V4 (normal mode), or non-withdrawal anchor | Immune |
+| ≤ V3, withdraws a fixed 0 — **all deployed withdraw-0 builders** | **permanent, deterministic DoS** (one deposit, once, forever) |
+| ≤ V3, withdraws the live balance | denied for as long as the attacker keeps paying — one deposit per build window (`04_sustained_dos.sh`); recovers the instant the stream stops |
+| pure Plutus V4 (normal mode) | immune (`0 <= balance` always holds) |
 
-So, scoped to **Plutus V3**: the fork turns the "balance is 0" invariant — which
-*every* withdraw-0 implementation assumes — into something any outsider can
-cheaply and permanently falsify. In the only form that is actually deployed
-(builders that emit `withdraw 0`), the DoS is **always possible and permanent**.
-It stops being so only by leaving the fixed-0 assumption (case b, a race) or
-leaving legacy mode entirely (case c, immune). You **cannot** prevent the
-deposits themselves — the reward address is the public script hash — so every
-fix below removes the *dependence* on the balance rather than blocking deposits.
+The economics differ sharply by victim type: a fixed-0 builder costs the
+attacker a *single* deposit, once, forever (nothing can ever drain it); an
+adaptive victim must be outbid continuously — the blanket stream has to
+put a deposit inside every build window, roughly one fee per second of
+denial on mainnet (thousands of ADA per day), while every failed victim
+attempt is free.
 
-## 5. Mitigations (ranked)
+Deployed implementations emit a fixed withdrawal of 0, so they are
+bricked-by-default the moment the fork activates — no contract redeploy is
+involved, the brick is purely a property of the transaction the protocol's
+off-chain builder emits. On-chain there is nothing to fix: the `spend` check
+is presence-only (any amount passes), and the deposits themselves cannot be
+blocked (the reward address is the public script hash). Fixes must remove the
+*dependence* on the balance — at minimum, builders should sweep the live
+balance instead of 0; see `README.md` → *Mitigations*.
 
-### M1 — Withdraw the *actual* balance, never a hard-coded 0  ·  off-chain, no redeploy
-Since the spend check is presence-only, the transaction builder can withdraw the
-live `balance` instead of `0`. Validator passes; exact-drain satisfied. This is
-the *minimum* change that stops the **permanent** DoS (case a) — it downgrades it
-to the **race** (case b). **Verified**: `03_recover_and_regrief.sh` (a) unlocks
-with amount = live balance. Make it routine — always sweep the balance to the
-protocol treasury/fee — so deposits become harmless donations. *Limitation:* the
-front-run race remains (retry on collision); no contract change needed, but every
-off-chain builder/indexer/wallet path that emits the unlock must be updated.
-
-### M2 — Replace the withdraw-0 anchor with a Dijkstra **guard script (CIP-112)**  ·  redesign
-Dijkstra ships guard scripts (`GuardingPurpose` / `RequireGuard`, tx-body
-`guards` / `requiredTopLevelGuards`): a script that runs **once per transaction**
-without spending or minting — purpose-built for the "run shared logic once" need
-that withdraw-0 was a hack for. Guards involve **no reward account**, so there is
-no balance to perturb and no exact-drain rule. This is the intended, structural
-fix. *Cost:* new script type + off-chain plumbing; the spend validators forward
-to a required guard instead of a withdrawal.
-
-### M3 — Move the unlock to pure **Plutus V4** (normal mode)  ·  recompile, post-Dijkstra
-If **every** script in the unlock tx is ≥ V4, the tx is in normal mode where
-`0 <= balance` holds, so withdraw-0 is valid at any balance — fully immune (case
-c). **Code-verified** via the `RelLTEQ` path; not runtime-tested here (V4
-currently has the same primitives as V3, so recompilation is the main work).
-*Sharp edge:* one V3 script anywhere in the tx re-arms legacy mode —
-all-or-nothing.
-
-### M4 — Use a mint/burn (or protocol-owned input) as the forwarding anchor  ·  redesign
-Instead of "a withdrawal from my credential exists," require "this tx mints
-token X from the central policy" (policy runs once per tx) or "this
-protocol-owned UTxO is spent." Neither is tied to a mutable reward balance.
-Robust, but adds a token round-trip or single-UTxO contention.
-
-### M5 — (promising, **needs verification**) Put the withdraw-0 in a CIP-118 **sub-transaction**
-In the ledger, legacy-mode **sub-transaction** withdrawals are checked with
-`<= balance` (`validateWithdrawalsAgainstOriginalAccounts` → `checkLegacy` uses
-`withdrawalsThatExceedAccountBalance`), while only **top-level** withdrawals must
-exact-drain. A 0-withdrawal carried in a sub-transaction would then be valid even
-with a non-zero balance, in legacy mode, without V4. This is a code-reading, not
-yet demonstrated here, and depends on which withdrawals set the spend validators
-observe in nested-tx context — **verify on-chain before relying on it.**
-
-## 6. Recommendation
-
-- **Immediate (every deployed V3 withdraw-0 protocol):** apply **M1** — change
-  the off-chain builders to withdraw the *live balance*, not `0`. This is what
-  turns the permanent, deterministic brick (case a) into a recoverable race
-  (case b), and needs no on-chain redeploy. It is urgent precisely because the
-  break is automatic at fork activation and affects contracts that cannot be
-  changed, only re-driven off-chain.
-- **To actually remove the attack (not just the freeze):** leave legacy mode.
-  Migrate the forwarding anchor off the reward account — **M2 (guards, CIP-112)**
-  preferred as the intended Dijkstra replacement, **M4 (mint)** as an option that
-  works today — and/or compile the unlock path to **V4 (M3)** so it runs in
-  normal mode and withdraw-0 is valid at any balance. These are immune, not just
-  recoverable.
-
-## Verification status
-
-| Claim | How verified |
-|---|---|
-| Legacy mode on any ≤V3 script; exact-drain `RelEQ` | ledger `Dijkstra.hs`, `Rules/Entities.hs` + devnet run |
-| Normal mode allows `0 <= balance` (`RelLTEQ`) | ledger `State/Account.hs` (code) |
-| Direct deposit needs no consent | ledger `Rules/Entities.hs` + devnet run (attacker = utxo2) |
-| Attack freezes amount-0 unlock | `scenarios/02_dos_direct_deposit.sh` |
-| Recovery via actual-balance withdrawal (M1) | `scenarios/03_recover_and_regrief.sh` (a) |
-| Front-run race | `scenarios/03_recover_and_regrief.sh` (c) |
-| Guards (CIP-112) exist (M2) | ledger `Dijkstra/Scripts.hs`, `TxBody.hs` (code) |
-| Sub-tx partial withdrawal in legacy mode (M5) | ledger `Rules/Entities.hs` (code) — **not run** |
-
-> Based on cardano-node 11.2.1 (pre-release) and cardano-ledger `54e24ba`.
-> Names/flags may shift before the mainnet hard fork (targeted Q1 2027, pending
-> governance), so re-verify against the release that actually forks.
+> Based on cardano-node 11.2.1 (pre-release) and cardano-ledger `54e24ba`;
+> names/flags may shift before the mainnet hard fork (targeted Q1 2027,
+> pending governance), so re-verify against the release that actually forks.

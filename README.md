@@ -28,9 +28,8 @@ guarded by the trick freeze. Recovery is possible only by withdrawing the exact
 live balance — which the attacker can bump again for ~1 lovelace per block,
 making the grief cheap, repeatable and front-runnable.
 
-> This bites Plutus V1–V3 validators (today's ecosystem). A pure-V4 transaction
-> is in "normal mode" where partial withdrawals are allowed, so the exact-drain
-> trigger does not apply — but V4-only is not yet where deployed contracts are.
+> This only work for Plutus V1–V3 validators. A pure-V4 transaction is in "normal mode" 
+> where partial withdrawals are allowed, so the exact-drain trigger does not apply.
 
 ## Layout
 
@@ -46,6 +45,7 @@ scenarios/
   01_happy_path.sh     batch-spend all UTxOs with one amount-0 withdrawal (works)
   02_dos_direct_deposit.sh   attacker bricks the vault for 1 lovelace
   03_recover_and_regrief.sh  exact-drain recovery, then cheap re-grief + front-run
+  04_sustained_dos.sh        deposit stream denies even adaptive retries, forever-ish
   run_all.sh           runs the whole sequence
 ```
 

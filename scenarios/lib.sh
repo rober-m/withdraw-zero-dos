@@ -118,18 +118,39 @@ drain_reward() {
   for _ in $(seq 1 60); do [ "$(vault_reward_balance)" = "0" ] && break; sleep 1; done
 }
 
+# Direct-deposit `amount` lovelace into the vault reward account from a chosen
+# input, using Dijkstra's --direct-deposit. No consent from the account is
+# required. `tag` names the work files (dep.raw/dep.signed by default).
+direct_deposit_from() {
+  local in="$1" amount="$2" tag="${3:-dep}" stake
+  stake="$(cat "$VAULT_STAKE_FILE")"
+  CLI transaction build --tx-in "$in" \
+    --direct-deposit "$stake+$amount" \
+    --change-address "$ATK_ADDR" --testnet-magic "$MAGIC" --out-file "$WORK/$tag.raw" >/dev/null
+  CLI transaction sign --tx-file "$WORK/$tag.raw" \
+    --signing-key-file "$ATK_SKEY" --testnet-magic "$MAGIC" --out-file "$WORK/$tag.signed"
+  submit "$WORK/$tag.signed" >/dev/null
+}
+
 # Attacker deposits `amount` lovelace straight into the vault reward account,
 # using Dijkstra's --direct-deposit. No consent from the account is required.
 attacker_direct_deposit() {
-  local amount="$1" stake in
-  stake="$(cat "$VAULT_STAKE_FILE")"
-  in="$(biggest_utxo "$ATK_ADDR")"
-  CLI transaction build --tx-in "$in" \
-    --direct-deposit "$stake+$amount" \
-    --change-address "$ATK_ADDR" --testnet-magic "$MAGIC" --out-file "$WORK/atk.raw" >/dev/null
-  CLI transaction sign --tx-file "$WORK/atk.raw" \
-    --signing-key-file "$ATK_SKEY" --testnet-magic "$MAGIC" --out-file "$WORK/atk.signed"
-  submit "$WORK/atk.signed" >/dev/null
+  direct_deposit_from "$(biggest_utxo "$ATK_ADDR")" "$1" atk
+}
+
+# Split an address's largest UTxO into `n` equal pure-ADA outputs at the same
+# address (plus change), so a stream of independent transactions can each
+# spend their own input without contending for a single UTxO.
+fan_out() {
+  local addr="$1" skey="$2" n="$3" each="$4" in outs=() i
+  in="$(biggest_utxo "$addr")"
+  for i in $(seq 1 "$n"); do outs+=(--tx-out "$addr+$each"); done
+  CLI transaction build --tx-in "$in" "${outs[@]}" \
+    --change-address "$addr" --testnet-magic "$MAGIC" --out-file "$WORK/fanout.raw" >/dev/null
+  CLI transaction sign --tx-file "$WORK/fanout.raw" \
+    --signing-key-file "$skey" --testnet-magic "$MAGIC" --out-file "$WORK/fanout.signed"
+  submit "$WORK/fanout.signed" >/dev/null
+  wait_for_utxo_count "$addr" "$((n + 1))"
 }
 
 # Try the withdraw-0 batch spend of all vault UTxOs with a given withdrawal
