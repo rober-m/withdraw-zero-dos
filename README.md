@@ -46,6 +46,7 @@ scenarios/
   02_dos_direct_deposit.sh   attacker bricks the vault for 1 lovelace
   03_recover_and_regrief.sh  exact-drain recovery, then cheap re-grief + front-run
   04_sustained_dos.sh        deposit stream denies even adaptive retries, forever-ish
+  08_feedback_builder.sh     defense: rebuild with the balance the node reports
   run_all.sh           runs the whole sequence
 ```
 
@@ -80,12 +81,14 @@ and enforces the real policy — every vault input must be signed by the owner i
 its datum. `publish` exists only because Dijkstra requires a script witness even
 to *register* the script's reward account.
 
-## Mitigations
+## Defenses
 
-- Don't make unlock depend on a reward withdrawal whose validity is sensitive to
-  the account balance. If you must withdraw, withdraw the **actual balance**, not
-  a hard-coded 0 (and accept the front-run race), or move the forwarding trigger
-  to something an outsider cannot perturb (e.g. a mint, or a spend of a
-  protocol-owned input).
-- Target Plutus **V4** semantics for the unlock path so the tx is in normal mode
-  (partial withdrawals allowed), removing the exact-drain trigger.
+See `DEFENSES.md`. In short:
+
+1. **Now, builders only:** withdraw the live reward balance instead of 0, and
+   on `WithdrawalAmountsInexactInLegacyMode` rebuild with the `expected`
+   amount the node reports. This turns a 0.17 ADA permanent freeze into a
+   stream costing the attacker ~14k ADA/day.
+2. **Full immunity, contract change:** replace withdraw-0 with an observer
+   (guard) script. Needs Plutus V4, so it waits on V4 tooling and a
+   re-review.

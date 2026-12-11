@@ -114,7 +114,7 @@ off-chain builder emits. On-chain there is nothing to fix: the `spend` check
 is presence-only (any amount passes), and the deposits themselves cannot be
 blocked (the reward address is the public script hash). Fixes must remove the
 *dependence* on the balance — at minimum, builders should sweep the live
-balance instead of 0; see `README.md` → *Mitigations*.
+balance instead of 0; see `DEFENSES.md`.
 
 > Based on cardano-node 11.2.1 (pre-release) and cardano-ledger `54e24ba`;
 > names/flags may shift before the mainnet hard fork (targeted Q1 2027,
